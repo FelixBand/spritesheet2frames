@@ -130,13 +130,30 @@ class Sheet:
         return (fr.h, fr.w) if fr.rotated else (fr.w, fr.h)
 
 
-def group_animations(frames):
+def split_name(name, digits=0):
+    """'eyeball_10003' -> ('eyeball_1', 3).  Returns (base, frame_number or None).
+
+    Animate pads frame numbers to 4 digits, so when the trailing digit run is longer
+    than that, the extra leading digits belong to the name (eyeball_1 + 0003), not to
+    the frame number. digits > 0 forces exactly that many frame digits; 0 = auto.
+    """
+    m = _TRAIL.match(name)
+    if not m:
+        return name, None
+    prefix, run = m.group(1), m.group(2)
+    n = digits if digits > 0 else (4 if len(run) > 4 else len(run))
+    n = min(n, len(run))
+    prefix, run = prefix + run[:len(run) - n], run[len(run) - n:]
+    return prefix, int(run)
+
+
+def group_animations(frames, digits=0):
     """'AIdle0000', 'AIdle0001' ... -> Anim('AIdle', [frames in numeric order])."""
     groups, order = {}, []
     for fr in frames:
-        m = _TRAIL.match(fr.name)
-        base = (m.group(1).rstrip(" _-") if m else fr.name) or "frames"
-        num = int(m.group(2)) if m else 0
+        base, num = split_name(fr.name, digits)
+        base = base.rstrip(" _-") or "frames"
+        num = 0 if num is None else num
         if base not in groups:
             groups[base] = []
             order.append(base)
@@ -273,7 +290,7 @@ def _build_gui(initial=None):
                                  QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
                                  QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
                                  QPlainTextEdit, QProgressBar, QPushButton, QSlider,
-                                 QSpinBox, QSplitter, QToolButton, QTreeWidget,
+                                 QScrollArea, QSpinBox, QSplitter, QStyleFactory, QToolButton, QTreeWidget,
                                  QTreeWidgetItem, QVBoxLayout, QWidget)
 
     IDX = Qt.ItemDataRole.UserRole
@@ -286,7 +303,7 @@ def _build_gui(initial=None):
 
         def __init__(self):
             super().__init__()
-            self.setMinimumSize(280, 280)
+            self.setMinimumSize(160, 160)
             self.pix = None
             self.bg = "Checkerboard"
             tile = QPixmap(16, 16)
@@ -353,10 +370,13 @@ def _build_gui(initial=None):
 
 
     class MainWindow(QMainWindow):
-        def __init__(self):
+        def __init__(self, initial=None):
             super().__init__()
+            self.initial = initial
             self.setWindowTitle("Reverse Engineer Spritesheets")
-            self.resize(1100, 740)
+            avail = QApplication.primaryScreen().availableGeometry()
+            self.resize(min(1100, int(avail.width() * 0.9)), min(740, int(avail.height() * 0.85)))
+            self.setMinimumSize(640, 440)
             self.setAcceptDrops(True)
             self.settings = QSettings("reverse_engineer_spritesheets", "gui")
 
@@ -397,6 +417,9 @@ def _build_gui(initial=None):
             self.filter.setClearButtonEnabled(True)
             self.filter.textChanged.connect(self.apply_filter)
             self.tree = QTreeWidget()
+            self._tree_style = QStyleFactory.create("Fusion")   # native style may hide item checkboxes on macOS
+            if self._tree_style is not None:
+                self.tree.setStyle(self._tree_style)
             self.tree.setHeaderLabels(["Animation", "Frames"])
             self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
             self.tree.header().setStretchLastSection(False)
@@ -426,6 +449,7 @@ def _build_gui(initial=None):
             self.play_btn.setText("Pause")
             self.play_btn.clicked.connect(self.toggle_play)
             self.slider = QSlider(Qt.Orientation.Horizontal)
+            self.slider.setMinimumWidth(80)
             self.slider.valueChanged.connect(self.show_frame)
             self.frame_label = QLabel("–")
             self.fps_spin = QSpinBox()
@@ -448,6 +472,12 @@ def _build_gui(initial=None):
             self.scale_spin.setSingleStep(0.25)
             self.scale_spin.setValue(1.0)
             self.scale_spin.valueChanged.connect(self.options_changed)
+            self.fdig_spin = QSpinBox()
+            self.fdig_spin.setRange(0, 9)
+            self.fdig_spin.setSpecialValueText("Auto")
+            self.fdig_spin.setToolTip("How many trailing digits of a frame name are the frame number.\n"
+                                      "Auto uses 4 when the digit run is longer (eyeball_10003 -> eyeball_1 + 0003).")
+            self.fdig_spin.valueChanged.connect(lambda _: self.load_sheet(keep=False))
             self.pad_spin = QSpinBox()
             self.pad_spin.setRange(0, 512)
             self.pad_spin.valueChanged.connect(self.options_changed)
@@ -473,6 +503,7 @@ def _build_gui(initial=None):
             form = QFormLayout(opts)
             form.addRow("Scale:", self.scale_spin)
             form.addRow("Padding:", self.pad_spin)
+            form.addRow("Frame digits:", self.fdig_spin)
             form.addRow("Canvas:", self.unify_combo)
             for w in (self.tight_cb, self.renum_cb, self.folders_cb, self.rot_cb, self.apng_cb,
                       self.sheet_cb, self.open_cb):
@@ -501,7 +532,7 @@ def _build_gui(initial=None):
 
             self.log = QPlainTextEdit()
             self.log.setReadOnly(True)
-            self.log.setMaximumHeight(110)
+            self.log.setMaximumHeight(70)
             self.log.setPlaceholderText("Log")
 
             right = QWidget()
@@ -509,7 +540,13 @@ def _build_gui(initial=None):
             rv.setContentsMargins(0, 0, 0, 0)
             rv.addWidget(self.preview, 1)
             rv.addLayout(ctl)
-            rv.addWidget(opts)
+            scroll = QScrollArea()
+            scroll.setWidget(opts)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setMinimumHeight(110)
+            rv.addWidget(scroll)
 
             split = QSplitter()
             split.addWidget(left)
@@ -539,7 +576,7 @@ def _build_gui(initial=None):
                 cb.setChecked(s.value(key, default, bool))
             self.bg_combo.setCurrentText(s.value("bg", BACKGROUNDS[0], str))
             last = s.value("path", "", str)
-            if last and Path(last).exists():
+            if last and not self.initial and Path(last).exists():
                 self.path_edit.setText(last)
                 QTimer.singleShot(0, lambda: self.open_path(last))
 
@@ -620,7 +657,7 @@ def _build_gui(initial=None):
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 self.sheet = Sheet(xml_path, png_path, rot_cw=self.rot_cb.isChecked())
-                self.anims = group_animations(self.sheet.frames)
+                self.anims = group_animations(self.sheet.frames, self.fdig_spin.value())
             except Exception as ex:
                 self.sheet, self.anims = None, []
                 QMessageBox.critical(self, "Could not load spritesheet", str(ex))
@@ -862,7 +899,7 @@ def _build_gui(initial=None):
 
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
-    win = MainWindow()
+    win = MainWindow(initial)
     win.show()
     if initial:
         win.open_path(initial)
@@ -882,7 +919,7 @@ def run_cli(args):
         except Exception as ex:
             print(f"  ! skipped: {ex}", file=sys.stderr)
             continue
-        anims = filter_anims(group_animations(sheet.frames), args.only)
+        anims = filter_anims(group_animations(sheet.frames, args.frame_digits), args.only)
         if args.list:
             for a in anims:
                 sizes = {Sheet.sprite_size(f) for f in a.frames}
@@ -923,6 +960,9 @@ def main(argv=None):
     ap.add_argument("--keep-names", action="store_true",
                     help="keep the sheet's own frame names instead of renumbering from 0000")
     ap.add_argument("--digits", type=int, default=4, help="digits in renumbered frames (default 4)")
+    ap.add_argument("--frame-digits", type=int, default=0,
+                    help="how many trailing digits of a frame name are the frame number "
+                         "(default 0 = auto: 4 when the digit run is longer, e.g. eyeball_10003)")
     ap.add_argument("--flat", action="store_true", help="don't mirror folders in animation names")
     ap.add_argument("--apng", action="store_true", help="also write an animated PNG per animation")
     ap.add_argument("--sheet", action="store_true", help="also write a re-packed sheet + JSON per animation")
